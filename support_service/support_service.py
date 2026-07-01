@@ -75,6 +75,30 @@ from utils import process_headers
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
 
+def _nr_link_ids(fallback_trace_id=None, fallback_span_id=None):
+    """Return (trace_id, span_id) for the CURRENT New Relic span.
+
+    LLM events must carry the trace/span id of the span that is actually
+    executing the model call so that AI Monitoring can correlate the event to a
+    recorded span. We read that from the agent's live linking metadata
+    (newrelic.agent.get_linking_metadata) at the point of recording, which
+    resolves to the enclosing @function_trace span.
+
+    Falls back to the request-scoped ids captured at the FastAPI endpoint. It
+    never falls back to a synthetic conversation id: a made-up trace_id matches
+    no Span, which is exactly what produces empty/orphaned traces in the
+    AI Monitoring UI.
+    """
+    trace_id, span_id = fallback_trace_id, fallback_span_id
+    try:
+        metadata = newrelic.agent.get_linking_metadata() or {}
+        trace_id = metadata.get("trace.id") or fallback_trace_id
+        span_id = metadata.get("span.id") or fallback_span_id
+    except Exception:
+        pass
+    return trace_id, span_id
+
+
 # --- Custom AsyncOpenAI LangChain Wrapper ---
 class AsyncOpenAIChatModel(BaseChatModel):
     """Custom LangChain chat model that uses AsyncOpenAI for New Relic instrumentation"""
@@ -212,15 +236,17 @@ class AsyncOpenAIChatModel(BaseChatModel):
             # Get application context for recording events
             app = newrelic.agent.application()
 
-            # Use trace IDs passed from FastAPI endpoint level
-            # (transaction context not available in LangChain async context)
-            trace_id = self.nr_trace_id if self.nr_trace_id else conversation_id
-            span_id = self.nr_span_id if self.nr_span_id else conversation_id
+            # Correlate the LLM events to the span actually running this call.
+            # Prefer the agent's live linking metadata (the enclosing
+            # @function_trace span); fall back to the request-scoped ids captured
+            # at the FastAPI endpoint. Never fall back to conversation_id, which
+            # is not a real trace and yields empty traces in AI Monitoring.
+            trace_id, span_id = _nr_link_ids(self.nr_trace_id, self.nr_span_id)
 
-            if trace_id == conversation_id:
-                logger.debug(f"Using conversation_id as fallback trace_id (nr_trace_id not available)")
+            if trace_id:
+                logger.info(f"Recording LLM events with trace_id={trace_id} span_id={span_id}")
             else:
-                logger.info(f"Using passed trace_id={trace_id}")
+                logger.warning("No New Relic trace context available; LLM events will not correlate to a span")
 
             # Record prompt messages (LlmChatCompletionMessage events)
             for i, msg in enumerate(openai_messages):
@@ -383,14 +409,17 @@ class NewRelicCallbackHandler(AsyncCallbackHandler):
             # Get the application object for recording events outside transaction context
             app = newrelic.agent.application()
             model_name = serialized.get("model", "gpt-4-1")
+            trace_id, span_id = _nr_link_ids()
 
             for i, prompt in enumerate(prompts):
                 token_count = self._count_tokens(prompt)
                 newrelic.agent.record_custom_event('LlmChatCompletionMessage', {
                     'id': f"{id(prompt)}_{i}",
+                    'trace_id': trace_id,
+                    'span_id': span_id,
                     'vendor': 'azure_openai',
                     'ingest_source': 'Python',
-                    'request_model': model_name,
+                    'request.model': model_name,
                     'role': 'user',
                     'content': prompt[:1000],  # Truncate for safety
                     'token_count': token_count,
@@ -409,6 +438,7 @@ class NewRelicCallbackHandler(AsyncCallbackHandler):
             if response.llm_output and "token_usage" in response.llm_output:
                 usage = response.llm_output["token_usage"]
                 model_name = response.llm_output.get("model_name", "gpt-4-1")
+                trace_id, span_id = _nr_link_ids()
 
                 # Record completion message events
                 for i, generation in enumerate(response.generations):
@@ -418,9 +448,11 @@ class NewRelicCallbackHandler(AsyncCallbackHandler):
 
                         newrelic.agent.record_custom_event('LlmChatCompletionMessage', {
                             'id': f"{id(gen)}_{i}_{j}",
+                            'trace_id': trace_id,
+                            'span_id': span_id,
                             'vendor': 'azure_openai',
                             'ingest_source': 'Python',
-                            'response_model': model_name,
+                            'response.model': model_name,
                             'role': 'assistant',
                             'content': completion_text[:1000],  # Truncate for safety
                             'token_count': token_count,
@@ -429,10 +461,12 @@ class NewRelicCallbackHandler(AsyncCallbackHandler):
 
                 # Record New Relic custom event for LLM completion summary
                 newrelic.agent.record_custom_event('LlmChatCompletionSummary', {
+                    'trace_id': trace_id,
+                    'span_id': span_id,
                     'vendor': 'azure_openai',
                     'ingest_source': 'Python',
-                    'request_model': model_name,
-                    'response_model': model_name,
+                    'request.model': model_name,
+                    'response.model': model_name,
                     'prompt_tokens': usage.get("prompt_tokens", 0),
                     'completion_tokens': usage.get("completion_tokens", 0),
                     'total_tokens': usage.get("total_tokens", 0),
